@@ -640,3 +640,24 @@ test('a short light job still leaves a protected heavy head its memory', async (
         await finished(holder);
     }
 }, 10_000);
+
+test('a short learned light job passes a protected heavy head that would not fit even without light jobs', async () => {
+    const { root, lock, env } = fixture({}, 2, 2);
+    env.BUILDLOCK_HEAVY_STARVE_SECONDS = '1';
+    learn(env, root, 'sleep 0.1', 3_000, 2);
+    const holder = start(['sleep', '30'], env, root);
+    try {
+        await waitFor(`${lock}.holder`);
+        // 40000 MB free - about 2048 MB growth of the ramping holder - 39000 MB < the 2048 MB reserve with no light job
+        // running: light jobs are not what keeps this protected head out.
+        writeFileSync(`${lock}.heavywait`, `${process.pid}\t${Math.floor(Date.now() / 1000) - 5}\t39000\n`);
+        expect((await finished(start(['sleep', '0.1'], { ...env, BUILDLOCK_TIMEOUT: '2' }, root), 4_000)).code).toBe(0);
+        // Without a learned run time a light job might hold its memory past the moment the head could start.
+        const unknown = await finished(start(['sleep', '0.2'], { ...env, BUILDLOCK_CLASS: 'light', BUILDLOCK_TIMEOUT: '0.5' }, root));
+        expect(unknown.code).toBe(73);
+        expect(unknown.stderr).toContain('for a heavy job that has waited longer');
+    } finally {
+        holder.kill('SIGTERM');
+        await finished(holder);
+    }
+}, 10_000);

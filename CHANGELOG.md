@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A light job no longer waits for a heavy job that light jobs are not holding back. A heavy job on memory past `HEAVY_STARVE_SECONDS` still has light jobs keep its budget free, except a light job with a learned run time (p90 of at least 3 runs) within `BACKFILL_MAX_SECONDS` while the heavy job would not fit even if every running light job ended (available memory plus their resident memory, less the growth of heavy jobs still ramping up). Before, any job ramping up kept that reservation on, so on a busy machine lint and single test files waited behind a type-check that could not start anyway. Once the heavy job would fit without light jobs, they keep its budget free again, so it waits at most for the short ones already running.
+- Job keys keep the name of a script that follows its interpreter's own flags (`bun --env-file=.env x.ts`, `node --max-old-space-size=4096 build.mjs`): before, every such script became `<p>` and shared one learned profile, so one long script moved all of them to the heavy lane. A `--flag=value` whose value is not a short word (`--el=[data-card="a"]`, `--out=dir/x`) keeps only `--flag=<v>`, and an argument that is neither a path nor a short word (a CSS selector, an expression, a quoted test name, an e-mail address) becomes `<v>`: browser captures and probes that differ only in what they point at now share a key and learn a budget instead of all running on the default. Those commands learn under the new key from their third run.
+
 ## 0.3.0
 
 **Memory waits**

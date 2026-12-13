@@ -54,6 +54,8 @@
 # BUILDLOCK_HEAVY_STARVE_SECONDS (60) on it is protected: light jobs keep its
 # budget free too and nothing backfills past it (head_protected), unless it is
 # hopeless (nothing ramping up, and even the critical floor would not fit it).
+# A light job with a learned p90 run within BACKFILL_MAX_SECONDS still starts
+# while the head would not fit even if every light job ended (light_passes_head).
 # Until then, or while hopeless, the oldest later heavy waiter with a learned
 # p90 run <= BUILDLOCK_BACKFILL_MAX_SECONDS (120; marked in its queue file; one at a time) may
 # start past it when it passes every check on its own ("admission":"backfill").
@@ -518,9 +520,13 @@ repo_root() {
 
 # Normalizes a command into a profile key component. A `sh -c` / `bash -lc`
 # string is split into words first. The executable, a `cd` target and a script
-# run by an interpreter (bun, node, python, ...) keep their base names; flags
-# stay verbatim; every other path-like argument (containing '/', or ending in
-# a source extension) becomes `<p>`, consecutive ones collapsing to one;
+# run by an interpreter (bun, node, python, ...; also after the interpreter's
+# own flags) keep their base names; flags
+# stay verbatim, except a `--flag=value` whose value is not a short word, which
+# becomes `--flag=<v>`; every other path-like argument (containing '/', or
+# ending in a source extension) becomes `<p>`, consecutive ones collapsing to
+# one; any other argument that is not a short word (a selector, an expression,
+# a quoted name, an e-mail address) becomes `<v>`;
 # truncated to 160 chars. Runs that differ only in which files they name share
 # a key; a whole-suite run with no path arguments, or another script, does not.
 normalize_cmd() {
@@ -533,6 +539,14 @@ normalize_cmd() {
             word="${arg##*/}"
         elif [[ "$arg" == -* ]]; then
             word="$arg"
+            # A flag keeps a short word value (--only=fast); a path, selector or expression value does not.
+            if [[ "$arg" == *=* && ! "${arg#*=}" =~ ^[A-Za-z0-9_.,:+-]{1,32}$ ]]; then word="${arg%%=*}=<v>"; fi
+            # An interpreter's own flags come before its script (bun --env-file=.env x.ts), which keeps its name.
+            if [[ "$prev" =~ ^(bun|node|tsx|deno|python3?|bash|sh|zsh)$ ]]; then
+                out+=" $word"
+                last_was_path=0
+                continue
+            fi
         elif [[ "$prev" == cd || ( "$prev" =~ ^(bun|node|tsx|deno|python3?|bash|sh|zsh)$ && "$arg" =~ \.(ts|mts|js|mjs|cjs|py|sh)$ ) ]]; then
             word="${arg##*/}"
         elif [[ "$arg" == */* || "$arg" =~ \.(ts|tsx|vue|js|mjs|json|md|yml|yaml|sh)$ ]]; then
@@ -540,6 +554,9 @@ normalize_cmd() {
             last_was_path=1
             prev="$arg"
             continue
+        elif [[ ! "$arg" =~ ^[A-Za-z0-9_.,:+=-]{1,40}$ ]]; then
+            # A selector, an expression, a quoted test name or an address names data, not a different command.
+            word='<v>'
         else
             word="$arg"
         fi
@@ -3874,11 +3891,43 @@ backfill_open() {
 # The extra memory a light job must leave free for a protected heavy head
 # ($1 = the running jobs), or 0.
 heavy_wait_reserve() {
-    if read_heavy_wait && head_protected "$hw_budget" "$hw_since" "${1-}"; then
+    if read_heavy_wait && head_protected "$hw_budget" "$hw_since" "${1-}" && ! light_passes_head "$hw_budget"; then
         printf '%s' "$hw_budget"
     else
         printf 0
     fi
+}
+
+# Succeeds when this light job may start without keeping a protected heavy
+# head's budget ($1) free: it has a learned p90 run within BACKFILL_MAX_SECONDS,
+# and the head would not fit even if every running light job ended (available
+# memory plus the light jobs' resident memory, less the growth of ramping heavy
+# jobs and the head's budget, is under the reserve), so light jobs are not what
+# keeps it waiting. Once the head would fit without them, light jobs keep its
+# budget free again, and it waits at most for the short ones already running.
+light_passes_head() {
+    local head_budget="$1" slot pid started _cwd memory class light_pids='' ramp_pids='' ramp_budgets=() rss i=0 light_kb=0 growth_kb=0
+    [[ -n "${est_run:-}" ]] && (( ${profile_count:-0} >= 3 && backfill_max_seconds > 0 && est_run <= backfill_max_seconds )) || return 1
+    while IFS=$'\t' read -r slot pid started _cwd memory class; do
+        [[ -n "$pid" ]] || continue
+        if [[ "$class" == light ]]; then
+            light_pids+="${light_pids:+ }$pid"
+        elif [[ "$started" =~ ^[0-9]+$ ]] && (( EPOCHSECONDS - started < ramp_seconds )); then
+            ramp_pids+="${ramp_pids:+ }$pid"
+            ramp_budgets+=("${memory:-$job_memory_mb}")
+        fi
+    done <<< "$(live_holders)"
+    while read -r rss; do
+        [[ "$rss" =~ ^[0-9]+$ ]] && light_kb=$(( light_kb + rss ))
+    done < <(tree_rss_kb "$light_pids")
+    while read -r rss; do
+        memory="${ramp_budgets[i]:-}"
+        i=$(( i + 1 ))
+        [[ "$rss" =~ ^[0-9]+$ && "$memory" =~ ^[0-9]+$ ]] || continue
+        (( rss >= memory * 1024 )) || growth_kb=$(( growth_kb + memory * 1024 - rss ))
+    done < <(tree_rss_kb "$ramp_pids")
+    read_avail
+    (( avail_now > 0 && avail_now + light_kb / 1024 - growth_kb / 1024 - head_budget < reserve_memory_mb ))
 }
 
 # wait_reason for the light lane. A heavy head starved of memory for a while

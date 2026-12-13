@@ -530,6 +530,25 @@ test('options without a value fail with a message', () => {
     }
 });
 
+test('a script after its interpreter\'s flags keeps its name in the key; other paths collapse', () => {
+    const { env } = sandbox();
+    const key = (...cmd: string[]) => run(['explain', ...cmd], env).stdout.split('\n').find(line => line.startsWith('key: ')) ?? '';
+    expect(key('bun', '--env-file=.env.dev', 'notes/a/measure.ts', 'x@example.com')).toContain('::bun --env-file=.env.dev measure.ts <v>');
+    expect(key('bun', '--env-file=.env.dev', 'notes/b/walk.ts')).toContain('::bun --env-file=.env.dev walk.ts');
+    expect(key('node', '--max-old-space-size=4096', 'tools/build.mjs', 'src/a.ts', 'src/b.ts')).toContain('::node --max-old-space-size=4096 build.mjs <p>');
+    expect(key('vitest', 'run', '--project', 'unit', 'tests/a.test.ts')).toContain('::vitest run --project unit <p>');
+});
+
+test('selector, expression and quoted-name arguments collapse to <v>; short word values stay', () => {
+    const { env } = sandbox();
+    const key = (...cmd: string[]) => run(['explain', ...cmd], env).stdout.split('\n').find(line => line.startsWith('key: ')) ?? '';
+    expect(key('bun', 'run', 'page', '--', 'shot', '/p/x', '--el=[data-card="a"] .tile', '--act=hover', '--out=.cache/notes/a')).toContain('::bun run page -- shot <p> --el=<v> --act=hover --out=<v>');
+    expect(key('bun', 'tool.ts', '/p/x', '[data-card="b"][data-layout="ring"]', '--limit=8')).toContain('::bun tool.ts <p> <v> --limit=8');
+    expect(key('vitest', 'run', '-t', 'keeps a note whose tone is unknown')).toContain('::vitest run -t <v>');
+    expect(key('bun', 'typecheck.ts', '--only=fast')).toContain('::bun typecheck.ts --only=fast');
+    expect(key('bun', 'typecheck.ts', '--only=tests-native')).toContain('::bun typecheck.ts --only=tests-native');
+});
+
 test('explain takes the same options as run', () => {
     const { env } = sandbox();
     const out = run(['explain', '--light', 'vitest', 'run'], env).stdout;
